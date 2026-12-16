@@ -7,7 +7,7 @@
 //! connections live in an [`Adapter`]: a [`Stack`] that never waits, or a
 //! [`Channel`] whose callers wait for a connection to come back. A
 //! [`Group`] keeps pools by name. Pools report wait and use times and their
-//! connection counts to a telemetry backend.
+//! connection counts to a telemetry backend, and per unit of work through [`Timings`].
 //!
 //! What a pool does with a resource after failed work, and the upkeep of
 //! idle resources, is up to the resource: implement [`Resource`].
@@ -15,7 +15,7 @@
 //! ```
 //! use utopia_pools::{Channel, Pool};
 //!
-//! # tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+//! # utopia_async::run(async {
 //! let pool = Pool::new(Channel::new(), "db", 4, || async { Ok::<_, std::io::Error>("connection".to_owned()) }, 1.0)?;
 //!
 //! let length = pool.with(async |connection: &String| Ok::<_, utopia_pools::Error>(connection.len())).await?;
@@ -57,16 +57,19 @@
 //! | `\InvalidArgumentException`, `\Exception` | [`Error::InvalidArgument`], [`Error::Exhausted`], [`Error::NotFound`], [`Error::Empty`]; `init`'s own error is [`Error::Init`] |
 
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 
 mod adapter;
 mod group;
 mod pool;
+mod timings;
 
 use std::future::Future;
 
 pub use adapter::{Adapter, Channel, Stack};
 pub use group::Group;
-pub use pool::{Connection, Pool};
+pub use pool::{Connection, Extra, Liveness, Pool};
+pub use timings::{CallTimings, PhaseTimings, PoolTimings, Timings};
 
 /// The getting started guide (`guide.md`), compiled and run with the doctests.
 #[cfg(doctest)]
@@ -86,7 +89,8 @@ pub enum Error {
     /// PHP: `\InvalidArgumentException`.
     #[error("{0}")]
     InvalidArgument(String),
-    /// No connection became available within the timeout.
+    /// No connection became available within the timeout, or none was to take while the pool
+    /// is stuck and fails fast ([`Pool::fail_fast`]).
     ///
     /// PHP: `\Exception` (`Pool '...' could not provide a connection ...`).
     #[error("{0}")]
@@ -172,7 +176,7 @@ mod tests {
         Pool::new(Channel::new(), "test", size, || async { Ok::<_, std::io::Error>("x".to_owned()) }, timeout).unwrap()
     }
 
-    #[tokio::test]
+    #[utopia_async::test]
     async fn pops_until_exhausted_then_reports_counts() {
         let pool = pool(2, 0.0);
         let a = pool.pop().await.unwrap();
@@ -186,7 +190,7 @@ mod tests {
         assert_eq!(pool.count(), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[utopia_async::test(threads = 4)]
     async fn waiters_share_the_pool_without_exceeding_it() {
         let created = Arc::new(AtomicUsize::new(0));
         let c = created.clone();
@@ -204,9 +208,9 @@ mod tests {
         let tasks: Vec<_> = (0..20)
             .map(|_| {
                 let pool = pool.clone();
-                tokio::spawn(async move {
+                utopia_async::spawn(async move {
                     pool.with(async |_: &String| {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        utopia_async::sleep(Duration::from_millis(5)).await;
                         Ok::<_, Error>(())
                     })
                     .await
@@ -220,24 +224,124 @@ mod tests {
         assert!(pool.is_full());
     }
 
-    #[tokio::test]
+    #[utopia_async::test]
     async fn a_pop_dropped_while_creating_frees_its_slot() {
         let pool = Pool::new(
             Channel::new(),
             "slow",
             1,
             || async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                utopia_async::sleep(Duration::from_millis(20)).await;
                 Ok::<_, std::io::Error>("x".to_owned())
             },
             1.0,
         )
         .unwrap();
         // Dropped mid-creation (a cancelled request).
-        assert!(tokio::time::timeout(Duration::from_millis(1), pool.pop()).await.is_err());
+        assert!(utopia_async::timeout(Duration::from_millis(1), pool.pop()).await.is_err());
         assert_eq!(pool.count(), 1);
         let connection = pool.pop().await.unwrap();
         assert_eq!(connection.resource(), "x");
+    }
+
+    #[test]
+    fn extras_are_bounded_across_clones_until_dropped() {
+        let pool = pool(4, 0.0);
+        let clone = pool.clone();
+        let first = pool.extra(2).unwrap();
+        let second = clone.extra(2).unwrap();
+        assert!(pool.extra(2).is_none());
+        assert!(pool.extra(0).is_none());
+        drop(first);
+        let third = clone.extra(2).unwrap();
+        assert!(pool.extra(2).is_none());
+        drop((second, third));
+        assert!(pool.extra(1).is_some());
+        assert_eq!(pool.count(), 4);
+    }
+
+    #[test]
+    fn clones_share_an_identity_no_other_pool_has() {
+        let (one, other) = (pool(1, 0.0), pool(1, 0.0));
+        assert_eq!(one.identity(), one.clone().identity());
+        assert_ne!(one.identity(), other.identity());
+    }
+
+    #[utopia_async::test(threads = 2)]
+    async fn waiters_are_counted_until_served_or_dropped() {
+        let pool = pool(1, 5.0);
+        let held = pool.pop().await.unwrap();
+        assert_eq!(pool.waiting(), 0);
+        let served = utopia_async::spawn({
+            let pool = pool.clone();
+            async move { pool.pop().await.map(|connection| pool.reclaim(&connection).count()) }
+        });
+        let dropped = utopia_async::spawn({
+            let pool = pool.clone();
+            async move { utopia_async::timeout(Duration::from_millis(100), pool.pop()).await.is_err() }
+        });
+        while pool.waiting() < 2 {
+            utopia_async::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(dropped.await.unwrap());
+        assert_eq!(pool.waiting(), 1);
+        assert!(pool.longest_wait() >= Duration::from_millis(100));
+        pool.reclaim(&held);
+        assert_eq!(served.await.unwrap().unwrap(), 1);
+        assert_eq!(pool.waiting(), 0);
+        assert_eq!(pool.longest_wait(), Duration::ZERO);
+    }
+
+    /// A pool that fails fast refuses a new pop at once while a pop timed out lately and a
+    /// quarter of the pool waits, the longest for half the timeout; a pop already waiting
+    /// still gets the next connection handed back, and the pool is no longer stuck.
+    #[utopia_async::test(threads = 4)]
+    async fn a_stuck_pool_that_fails_fast_refuses_new_pops_at_once() {
+        let pool = pool(1, 0.2);
+        pool.fail_fast();
+        let held = pool.pop().await.unwrap();
+        assert!(!pool.is_stuck(), "no pop has timed out");
+        assert!(pool.pop().await.is_err(), "waits its whole timeout");
+        let waiter = utopia_async::spawn({
+            let pool = pool.clone();
+            async move { pool.pop().await.map(|connection| pool.reclaim(&connection).count()) }
+        });
+        while pool.longest_wait() < Duration::from_millis(100) {
+            utopia_async::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(pool.is_stuck());
+        let start = std::time::Instant::now();
+        let error = pool.pop().await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_millis(50), "refused at once");
+        assert!(matches!(error, Error::Exhausted(_)));
+        assert_eq!(
+            error.to_string(),
+            "Pool 'test' could not provide a connection: its pops time out (size 1, active 1, idle 0)"
+        );
+        assert_eq!(pool.waiting(), 1, "the refused pop never waited");
+        pool.reclaim(&held);
+        assert_eq!(waiter.await.unwrap().unwrap(), 1);
+        assert!(!pool.is_stuck());
+    }
+
+    /// Without [`Pool::fail_fast`] a stuck pool's pops wait their whole timeout, as PHP's do.
+    #[utopia_async::test(threads = 4)]
+    async fn a_stuck_pool_waits_unless_it_fails_fast() {
+        let pool = pool(1, 0.2);
+        let _held = pool.pop().await.unwrap();
+        assert!(pool.pop().await.is_err());
+        let waiter = utopia_async::spawn({
+            let pool = pool.clone();
+            async move { pool.pop().await.is_err() }
+        });
+        while pool.longest_wait() < Duration::from_millis(100) {
+            utopia_async::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(pool.is_stuck());
+        let start = std::time::Instant::now();
+        assert!(pool.pop().await.is_err());
+        assert!(start.elapsed() >= Duration::from_millis(150), "waited the timeout");
+        assert!(waiter.await.unwrap());
     }
 
     #[test]
