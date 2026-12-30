@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "utopia-pools"
-version = "0.1.0"
+version = "0.2.0"
 build = false
 publish = true
 autolib = false
@@ -23,11 +23,11 @@ autotests = false
 autobenches = false
 description = "Fixed-capacity pools of lazily created resources (connections), with bounded waits, recovery, upkeep, groups and telemetry."
 readme = "README.md"
-license = "BSD-3-Clause"
+license = "MIT"
 repository = "https://github.com/utopia-rs/pools"
 
 [package.metadata.utopia]
-category = "platform"
+category = "runtime"
 php-sync = "809d2819d7da00d8b2f486e3bcb4c98a5265e950"
 
 [lib]
@@ -43,10 +43,10 @@ package = "utopia-php-std"
 version = "2"
 
 [dependencies.utopia-async]
-version = "0.1.0"
+version = "0.1.2"
 
 [dependencies.utopia-telemetry]
-version = "0.1.0"
+version = "0.1.1"
 default-features = false
 
 [lints.clippy]
